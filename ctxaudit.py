@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ctxaudit - audit the real cost of your CLAUDE.md tree.
+ctxaudit - audit the real cost of your agent context files.
 
 Claude Code loads CLAUDE.md from your working directory AND every parent
 directory, every single session. In a repo with nested context files that
@@ -9,6 +9,10 @@ instructions getting ignored, stale rules resurfacing, context running out
 early.
 
 This tool makes the number visible, then tells you what to cut.
+
+Handles both conventions, and does not confuse them:
+  CLAUDE.md / CLAUDE.local.md  cumulative - every ancestor loads too
+  AGENTS.md                    nearest-wins - only the closest file applies
 
 Zero dependencies. Python 3.8+. Reads only; never writes to your files.
 
@@ -37,10 +41,24 @@ import re
 import sys
 from collections import defaultdict
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
-# Files Claude Code treats as directory-scoped instruction files.
-CONTEXT_FILENAMES = ("CLAUDE.md", "CLAUDE.local.md")
+# Directory-scoped instruction files, and how each convention inherits.
+#
+#   cumulative -- every ancestor file loads as well as the local one. This is
+#                 what Claude Code does with CLAUDE.md, and it is why deep
+#                 directories quietly pay for instructions they never wrote.
+#   nearest    -- only the closest file applies; ancestors are fallbacks that
+#                 do not load. This is the AGENTS.md convention.
+#
+# The distinction is not cosmetic: applying cumulative maths to a nearest-wins
+# convention would invent inherited tokens that are never actually paid.
+CONTEXT_FILES = {
+    "CLAUDE.md": "cumulative",
+    "CLAUDE.local.md": "cumulative",
+    "AGENTS.md": "nearest",
+}
+CONTEXT_FILENAMES = tuple(CONTEXT_FILES)
 
 # Directories never worth walking into.
 SKIP_DIRS = {
@@ -142,10 +160,13 @@ def read_context_file(path, root):
         return None
 
     lines = text.splitlines()
+    name = os.path.basename(path)
     return {
         "path": path,
         "relpath": os.path.relpath(path, root) or os.path.basename(path),
         "dir": os.path.dirname(path),
+        "name": name,
+        "mode": CONTEXT_FILES.get(name, "cumulative"),
         "text": text,
         "lines": len(lines),
         "chars": len(text),
@@ -257,9 +278,16 @@ def simulate_loads(files, root):
     sims = []
     for d in sorted(by_dir):
         chain = []
+        seen_nearest = set()
         cur = d
         while True:
             for f in by_dir.get(cur, []):
+                if f["mode"] == "nearest":
+                    # Only the closest file of this convention applies;
+                    # anything further up is a fallback that never loads.
+                    if f["name"] in seen_nearest:
+                        continue
+                    seen_nearest.add(f["name"])
                 chain.append(f)
             if os.path.abspath(cur) == root:
                 break
@@ -406,6 +434,17 @@ def find_duplication(files, min_words):
         # Keep one copy, delete the rest.
         reclaimable = sum(toks[1:])
         exact = len({blocks[i]["fp"] for i in members}) == 1
+
+        # If every copy lives in a nearest-wins file of the same convention,
+        # only one of them is ever loaded, so nothing is reclaimed per
+        # session. It is still worth reporting: the copies drift apart and
+        # whichever one wins is no longer the one anybody edited.
+        names = {blocks[i]["file"]["name"] for i in members}
+        modes = {blocks[i]["file"]["mode"] for i in members}
+        drift_only = modes == {"nearest"} and len(names) == 1
+        if drift_only:
+            reclaimable = 0
+
         locations = sorted(
             ({"relpath": blocks[i]["file"]["relpath"],
               "line": blocks[i]["block"]["line"]} for i in members),
@@ -416,6 +455,7 @@ def find_duplication(files, min_words):
             "copies": len(members),
             "files": len(paths),
             "exact": exact,
+            "drift_only": drift_only,
             "reclaimable_tokens": reclaimable,
             "block_tokens": toks[0],
             "locations": locations,
@@ -557,17 +597,29 @@ def recommendations(sims, dups, bloat, stale, max_lines, root_files):
     """Concrete, ordered next actions. No generic advice."""
     recs = []
 
-    if dups:
-        wasted = sum(d["reclaimable_tokens"] for d in dups)
-        top = dups[0]
+    costly = [d for d in dups if not d.get("drift_only")]
+    drifting = [d for d in dups if d.get("drift_only")]
+
+    if costly:
+        wasted = sum(d["reclaimable_tokens"] for d in costly)
+        top = costly[0]
         recs.append(
             "Reclaim ~%s tokens by de-duplicating %d repeated block(s). Worst "
             "offender appears in %d files (%s) -- hoist it into the nearest "
-            "shared parent CLAUDE.md and delete the %d copies."
-            % (human(wasted), len(dups), top["files"],
+            "shared parent file and delete the %d copies."
+            % (human(wasted), len(costly), top["files"],
                ", ".join(l["relpath"] for l in top["locations"][:2]) +
                (" ..." if len(top["locations"]) > 2 else ""),
                top["copies"] - 1)
+        )
+
+    if drifting:
+        recs.append(
+            "%d block(s) are repeated across nearest-wins files (AGENTS.md). "
+            "They cost no tokens, because only the closest file loads -- but "
+            "the copies drift apart, and the one that wins stops matching the "
+            "one people edit. Keep a single source and link to it."
+            % len(drifting)
         )
 
     if bloat:
@@ -637,9 +689,11 @@ def report(data, c, top):
     sc = data["score"]
     grade_colour = c.green if sc["grade"] in ("A", "B") else (
         c.yellow if sc["grade"] == "C" else c.red)
+    kinds = sorted({f["name"] for f in files})
     w("  %s   %s" % (
         grade_colour(c.bold("Context health: %d/100 (%s)" % (sc["score"], sc["grade"]))),
-        c.dim("%d files, %s tokens total" % (len(files), human(data["total_tokens"]))),
+        c.dim("%d files, %s tokens total  [%s]"
+              % (len(files), human(data["total_tokens"]), ", ".join(kinds))),
     ))
     if sc["penalties"]:
         for label, p in sc["penalties"]:
@@ -672,16 +726,23 @@ def report(data, c, top):
     dups = data["duplication"]
     if dups:
         wasted = sum(d["reclaimable_tokens"] for d in dups)
+        drift = sum(1 for d in dups if d.get("drift_only"))
+        tail = "~%s tokens reclaimable" % human(wasted)
+        if drift:
+            tail += ", %d drift-only" % drift
         w(c.bold("  DUPLICATED INSTRUCTIONS") +
-          c.dim("  (%d repeated block(s), ~%s tokens reclaimable)"
-                % (len(dups), human(wasted))))
+          c.dim("  (%d repeated block(s), %s)" % (len(dups), tail)))
         w("")
         for d in dups[:top]:
             kind = "identical" if d["exact"] else "near-identical"
+            if d.get("drift_only"):
+                note = c.dim("  drift risk - only one ever loads")
+            else:
+                note = c.dim("  reclaim ~%s tokens" % human(d["reclaimable_tokens"]))
             w("  %s %s" % (
                 c.yellow("*"),
                 c.bold("%s block in %d files" % (kind, d["files"])),
-            ) + c.dim("  reclaim ~%s tokens" % human(d["reclaimable_tokens"])))
+            ) + note)
             for loc in d["locations"][:4]:
                 w("    %s:%d" % (loc["relpath"], loc["line"]))
             if len(d["locations"]) > 4:

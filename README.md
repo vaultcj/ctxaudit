@@ -1,6 +1,6 @@
 # ctxaudit
 
-**See what your `CLAUDE.md` files actually cost you.**
+**See what your `CLAUDE.md` and `AGENTS.md` files actually cost you.**
 
 ![ctxaudit report](docs/demo.png)
 
@@ -18,39 +18,12 @@ the symptoms:
 
 `ctxaudit` makes the number visible, then tells you what to cut.
 
-```
-$ python3 ctxaudit.py .
+Every number in the screenshot above is real output from the bundled
+`examples/demo-repo`, not a mockup. Run it yourself in two commands.
 
-  Context health: 30/100 (F)   21 files, 44k tokens total
-    -6   Heaviest load chain is 4.8k tokens
-    -25  1.7k tokens reclaimable from duplication
-    -20  5 of 21 file(s) over 200 lines
-    -15  18 file(s) stale
-
-  WHAT LOADS, AND WHERE  (every session pays this)
-
-  working directory                                own inherited   total
-  ----------------------------------------------------------------------
-  02_Health/Fitness                               4.0k       791    4.8k !
-  02_Health/Nutrition                             3.8k       791    4.6k !
-  03_Finance/Finances                             3.7k       879    4.5k !
-
-  DUPLICATED INSTRUCTIONS  (15 repeated blocks, ~1.7k tokens reclaimable)
-
-  * near-identical block in 8 files  reclaim ~366 tokens
-    01_Prompt_Engineering/CLAUDE.md:84
-    02_Health/Fitness/CLAUDE.md:85
-    ... +6 more copies
-    "### Version Management **Bump version when:** Changes to CRAFT-C…"
-
-  DO THIS NEXT
-
-  1. Reclaim ~1.7k tokens by de-duplicating 15 repeated block(s). Worst
-     offender appears in 8 files — hoist it into the nearest shared parent
-     CLAUDE.md and delete the 7 copies.
-```
-
-That's real output from a real 23-file setup, not a mockup.
+The row that usually lands hardest is `packages/web/admin`: **46 tokens of its
+own, 1.4k inherited.** Thirty times its own context, paid on every session,
+for instructions written somewhere else.
 
 ---
 
@@ -64,6 +37,24 @@ python3 ctxaudit.py /path/to/your/repo
 ```
 
 It **only reads**. It never modifies, moves, or deletes anything.
+
+---
+
+## Two conventions, two sets of rules
+
+`ctxaudit` reads both of the common context conventions, and treats them
+differently because they load differently:
+
+| File | Inheritance | What that means |
+|---|---|---|
+| `CLAUDE.md`, `CLAUDE.local.md` | **Cumulative** | Every ancestor loads too. A deep package pays for every parent's instructions, and cannot opt out. |
+| `AGENTS.md` | **Nearest-wins** | Only the closest file applies. Ancestors are fallbacks that never load. |
+
+This distinction is not cosmetic. Applying cumulative arithmetic to a
+nearest-wins convention would invent inherited tokens nobody actually pays —
+so duplication across `AGENTS.md` files is reported as **drift risk**, not as
+reclaimable tokens. The copies cost nothing per session, but they diverge, and
+the one that wins stops matching the one people edit.
 
 ---
 
@@ -173,7 +164,7 @@ instruction quality.
 python3 test_ctxaudit.py
 ```
 
-41 tests, stdlib only. Covers inheritance arithmetic, cluster collapsing,
+53 tests, stdlib only. Covers both inheritance modes, cluster collapsing,
 reclaimable-token math, date parsing (including malformed dates), code-fence
 exclusion, and CLI exit codes.
 

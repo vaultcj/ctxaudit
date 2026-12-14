@@ -164,6 +164,76 @@ class TestDuplication(TreeCase):
         self.assertEqual(self.audit()["duplication"], [])
 
 
+class TestInheritanceModes(TreeCase):
+    """
+    CLAUDE.md is cumulative (every ancestor loads). AGENTS.md is nearest-wins
+    (only the closest applies). Treating them the same would invent inherited
+    tokens that are never actually paid.
+    """
+
+    def test_agents_md_is_discovered(self):
+        self.write("AGENTS.md", "# Root agents\n")
+        self.assertEqual(len(self.audit()["files"]), 1)
+
+    def test_agents_md_does_not_inherit_from_parent(self):
+        self.write("AGENTS.md", "r" * 400)
+        self.write("a/AGENTS.md", "a" * 400)
+        d = self.audit()
+        deep = [s for s in d["loads"] if s["reldir"] == "a"][0]
+        self.assertEqual(deep["own_tokens"], 100)
+        self.assertEqual(deep["inherited_tokens"], 0, "nearest-wins must not inherit")
+        self.assertEqual(deep["file_count"], 1)
+
+    def test_agents_md_falls_back_to_ancestor_when_absent(self):
+        # No local AGENTS.md, so the nearest ancestor is what applies.
+        self.write("AGENTS.md", "r" * 400)
+        self.write("a/CLAUDE.md", "a" * 400)
+        d = self.audit()
+        deep = [s for s in d["loads"] if s["reldir"] == "a"][0]
+        self.assertEqual(deep["own_tokens"], 100)
+        self.assertEqual(deep["inherited_tokens"], 100)
+
+    def test_claude_md_still_accumulates(self):
+        self.write("CLAUDE.md", "r" * 400)
+        self.write("a/CLAUDE.md", "a" * 400)
+        d = self.audit()
+        deep = [s for s in d["loads"] if s["reldir"] == "a"][0]
+        self.assertEqual(deep["inherited_tokens"], 100)
+
+    def test_both_conventions_coexist(self):
+        self.write("CLAUDE.md", "r" * 400)
+        self.write("a/CLAUDE.md", "c" * 400)
+        self.write("a/AGENTS.md", "g" * 400)
+        d = self.audit()
+        deep = [s for s in d["loads"] if s["reldir"] == "a"][0]
+        # Local CLAUDE.md + local AGENTS.md + inherited root CLAUDE.md.
+        self.assertEqual(deep["own_tokens"], 200)
+        self.assertEqual(deep["inherited_tokens"], 100)
+
+    def test_duplicate_across_agents_md_is_drift_not_waste(self):
+        self.write("a/AGENTS.md", BLOCK + "\n")
+        self.write("b/AGENTS.md", BLOCK + "\n")
+        dups = self.audit()["duplication"]
+        self.assertEqual(len(dups), 1)
+        self.assertTrue(dups[0]["drift_only"])
+        self.assertEqual(dups[0]["reclaimable_tokens"], 0,
+                         "only one nearest-wins file loads, so nothing is reclaimed")
+
+    def test_duplicate_across_claude_md_is_real_waste(self):
+        self.write("a/CLAUDE.md", BLOCK + "\n")
+        self.write("b/CLAUDE.md", BLOCK + "\n")
+        dups = self.audit()["duplication"]
+        self.assertFalse(dups[0]["drift_only"])
+        self.assertGreater(dups[0]["reclaimable_tokens"], 0)
+
+    def test_mixed_convention_duplicate_counts_as_waste(self):
+        # A CLAUDE.md and an AGENTS.md can both load, so this one does cost.
+        self.write("a/CLAUDE.md", BLOCK + "\n")
+        self.write("b/AGENTS.md", BLOCK + "\n")
+        dups = self.audit()["duplication"]
+        self.assertFalse(dups[0]["drift_only"])
+
+
 class TestFreshness(TreeCase):
     def test_last_updated_field_parsed(self):
         self.write("CLAUDE.md", "# T\n\n**Last Updated:** 2026-10-01\n")
